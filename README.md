@@ -1,4 +1,5 @@
 # Agent Status Dashboard
+<img width="1887" height="924" alt="image" src="https://github.com/user-attachments/assets/43d8f303-2a91-4b55-9939-1415c354085a" />
 
 A local web dashboard that monitors AI coding agents running in tmux — Claude Code, Codex, Gemini CLI, OpenCode, and OpenClaw.
 
