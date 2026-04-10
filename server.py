@@ -23,7 +23,7 @@ from collections import deque
 from typing import Any
 
 from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
 
@@ -643,13 +643,77 @@ def build_status() -> dict[str, Any]:
         "sessions": sessions,
     }
 
+# ── SSE client management ────────────────────────────────────────────
+
+POLL_INTERVAL = 5  # seconds between status checks
+
+_sse_clients: set[asyncio.Queue] = set()
+_prev_snapshot_counts: dict = {}
+_prev_snapshot_statuses: dict[str, str] = {}
+_prev_activity_len: int = 0
+_history_tick: int = 0
+
+def _sse_format(event: str, data: Any) -> str:
+    payload = json.dumps(data, separators=(",", ":"))
+    return f"event: {event}\ndata: {payload}\n\n"
+
+def _broadcast(event: str, data: Any):
+    msg = _sse_format(event, data)
+    dead: list[asyncio.Queue] = []
+    for q in _sse_clients:
+        try:
+            q.put_nowait(msg)
+        except asyncio.QueueFull:
+            dead.append(q)
+    for q in dead:
+        _sse_clients.discard(q)
+
+# ── build feed (tmux pane captures) ─────────────────────────────────
+
+def build_feed() -> list[dict]:
+    agents_cfg = load_agent_configs()
+    panes = tmux_panes()
+    feeds = []
+    for p in panes:
+        file_info = read_status_file(p["pane_id"], p["current_cmd"])
+        if file_info:
+            kind = file_info["agent"]
+            status = file_info["status"]
+        else:
+            kind = detect_agent_kind(p, agents_cfg)
+            if not kind:
+                continue
+            status = infer_status(p, kind, agents_cfg)
+        if not kind:
+            continue
+        abbrev = agents_cfg.get(kind, {}).get("abbrev", "")
+        label = p["agent_label"].strip() or p["pane_title"].strip() or p["current_cmd"]
+        try:
+            text = subprocess.check_output(
+                ["tmux", "capture-pane", "-p", "-J", "-t", p["pane_id"], "-S", "-20"],
+                text=True, timeout=3,
+            )
+            lines = [l for l in text.splitlines() if l.strip()][-20:]
+        except (subprocess.SubprocessError, FileNotFoundError):
+            lines = []
+        feeds.append({
+            "pane_id": p["pane_id"],
+            "label": label[:50],
+            "kind": kind,
+            "abbrev": abbrev,
+            "status": status,
+            "location": f'{p["session"]}:{p["window_index"]}.{p["pane_index"]}',
+            "lines": lines,
+        })
+    return feeds
+
 # ── FastAPI app ──────────────────────────────────────────────────────
 
 app = FastAPI(title="Agent Status Dashboard", docs_url=None, redoc_url=None)
 
 @app.get("/api/status")
 async def api_status():
-    data = build_status()
+    data = await asyncio.to_thread(build_status)
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 @app.get("/api/history")
@@ -664,35 +728,101 @@ async def api_history(period: str = Query("1h")):
 async def api_activity():
     return JSONResponse({"entries": list(activity_log)})
 
+@app.get("/api/feed")
+async def api_feed():
+    feeds = await asyncio.to_thread(build_feed)
+    return JSONResponse({"feeds": feeds}, headers={"Cache-Control": "no-store"})
+
+@app.get("/api/stream")
+async def api_stream():
+    queue: asyncio.Queue = asyncio.Queue(maxsize=50)
+    _sse_clients.add(queue)
+
+    async def event_generator():
+        try:
+            # Send initial full state
+            data = await asyncio.to_thread(build_status)
+            yield _sse_format("status", data)
+            yield _sse_format("activity", {"entries": list(activity_log)})
+            # Stream updates
+            while True:
+                msg = await queue.get()
+                yield msg
+        except asyncio.CancelledError:
+            pass
+        finally:
+            _sse_clients.discard(queue)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
 @app.get("/")
 async def index():
     return FileResponse(STATIC_DIR / "index.html")
 
-# Serve static files (CSS, JS, images if any)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-# ── background history sampler ───────────────────────────────────────
+# ── background status poller (replaces history_sampler) ──────────────
 
-async def history_sampler():
+async def status_poller():
+    global _prev_snapshot_counts, _prev_snapshot_statuses, _prev_activity_len, _history_tick
     while True:
         try:
-            data = build_status()
-            snapshot = {
-                "ts": data["ts"],
-                **data["counts"],
-                "agents": data["agent_panes"],
-            }
-            history_buffer.append(snapshot)
+            data = await asyncio.to_thread(build_status)
+
+            # Detect status changes → broadcast to SSE clients
+            new_counts = data["counts"]
+            new_statuses = {}
+            for s in data["sessions"].values():
+                for w in s["windows"].values():
+                    for p in w["panes"]:
+                        if p["kind"]:
+                            new_statuses[p["pane_id"]] = p["status"]
+
+            if new_counts != _prev_snapshot_counts or new_statuses != _prev_snapshot_statuses:
+                _broadcast("status", data)
+                _prev_snapshot_counts = new_counts
+                _prev_snapshot_statuses = new_statuses
+
+            # Activity delta
+            cur_len = len(activity_log)
+            if cur_len > _prev_activity_len:
+                delta = cur_len - _prev_activity_len
+                _broadcast("activity", {
+                    "delta": True,
+                    "entries": list(activity_log)[:delta],
+                })
+                _prev_activity_len = cur_len
+
+            # History snapshot every 30s (every 6 ticks at 5s interval)
+            _history_tick += 1
+            if _history_tick % (HISTORY_INTERVAL // POLL_INTERVAL) == 0:
+                snapshot = {
+                    "ts": data["ts"],
+                    **data["counts"],
+                    "agents": data["agent_panes"],
+                }
+                history_buffer.append(snapshot)
+                _broadcast("history", {"point": snapshot})
+
         except Exception:
             pass
-        await asyncio.sleep(HISTORY_INTERVAL)
+        await asyncio.sleep(POLL_INTERVAL)
 
 @app.on_event("startup")
 async def startup():
-    asyncio.create_task(history_sampler())
+    asyncio.create_task(status_poller())
 
 # ── main ─────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    print(f"Agent Dashboard v2 → http://localhost:{PORT}")
+    print(f"Agent Dashboard v3 → http://localhost:{PORT}")
+    print(f"  SSE: /api/stream  |  Feed: /api/feed")
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")
